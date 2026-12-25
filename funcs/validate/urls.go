@@ -13,8 +13,13 @@ func Clear(links []string) []string {
 	var result []string
 
 	for _, link := range links {
+		// Tolerate CRLF line endings and stray whitespace in URL lists.
+		link = strings.TrimSpace(link)
 		isGoodUrl := true
-		u, _ := url.Parse(link)
+		u, err := url.Parse(link)
+		if err != nil {
+			continue
+		}
 
 		for _, ext := range badExtensions {
 			if strings.HasSuffix(strings.ToLower(u.Path), ext) {
@@ -31,6 +36,33 @@ func Clear(links []string) []string {
 		}
 	}
 	return result
+}
+
+// SplitHeader splits a "Name: Value" header at the first colon only, so that
+// values containing colons (URLs, tokens) are kept whole. It reports false for
+// headers the HTTP client would refuse to send.
+func SplitHeader(header string) (name string, value string, ok bool) {
+	name, value, ok = strings.Cut(header, ":")
+	name, value = strings.TrimSpace(name), strings.TrimSpace(value)
+	if !ok || !isHeaderName(name) || strings.ContainsAny(value, "\r\n\x00") {
+		return "", "", false
+	}
+	return name, value, true
+}
+
+// isHeaderName reports whether name is a valid header field name (RFC 9110
+// token).
+func isHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, c := range name {
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && !strings.ContainsRune("!#$%&'*+-.^_`|~", c) {
+			return false
+		}
+	}
+	return true
 }
 
 func IsUrl(str string) bool {

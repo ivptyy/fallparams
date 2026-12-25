@@ -9,10 +9,13 @@ import (
 	"github.com/projectdiscovery/katana/pkg/output"
 	"github.com/projectdiscovery/katana/pkg/types"
 	"math"
+	"sync"
 )
 
 func SimpleCrawl(link string, myOptions *opt.Options) []string {
 	var allParams []string
+	// katana delivers results from many goroutines at once.
+	var mu sync.Mutex
 	options := &types.Options{
 		MaxDepth:               myOptions.MaxDepth, // Maximum depth to crawl
 		ScrapeJSResponses:      true,
@@ -49,11 +52,13 @@ func SimpleCrawl(link string, myOptions *opt.Options) []string {
 		Strategy:         "depth-first", // Visit strategy (depth-first, breadth-first)
 		OnResult: func(result output.Result) {
 			if result.HasResponse() {
-				allParams = append(allParams, parameters.Find(
+				found := parameters.Find(
 					result.Request.URL,
 					result.Response.Body,
-					result.Response.Resp.Header.Get("Content-Type"))...,
-				)
+					result.Response.Resp.Header.Get("Content-Type"))
+				mu.Lock()
+				allParams = append(allParams, found...)
+				mu.Unlock()
 			}
 		},
 	}
@@ -63,14 +68,10 @@ func SimpleCrawl(link string, myOptions *opt.Options) []string {
 	}
 
 	crawlerOptions, err := types.NewCrawlerOptions(options)
-	if err != nil {
-		gologger.Fatal().Msg(err.Error())
-	}
+	utils.CheckError(err)
 	defer crawlerOptions.Close()
 	crawler, err := standard.New(crawlerOptions)
-	if err != nil {
-		gologger.Fatal().Msg(err.Error())
-	}
+	utils.CheckError(err)
 	defer crawler.Close()
 	utils.Silent()
 	err = crawler.Crawl(link)

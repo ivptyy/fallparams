@@ -3,15 +3,19 @@ package utils
 import (
 	"bufio"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"github.com/ImAyrix/fallparams/funcs/opt"
 	"github.com/projectdiscovery/gologger"
-	"io"
 	"io/ioutil"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
@@ -19,11 +23,21 @@ const (
 	colorGreen = "\033[32m"
 	colorBlue  = "\033[34m"
 	colorRed   = "\033[0;31m"
+
+	// GitHub answers this URL with a redirect to the latest release's tag page,
+	// e.g. https://github.com/ImAyrix/fallparams/releases/tag/v1.0.12
+	latestReleaseURL = "https://github.com/ImAyrix/fallparams/releases/latest"
 )
+
+var releaseTagRegex = regexp.MustCompile(`/releases/tag/[vV]?(\d+\.\d+\.\d+)`)
 
 var (
 	OriginalStdout *os.File = os.Stdout
 	OriginalStderr *os.File = os.Stderr
+
+	// Silent and Speak are called by crawls running in parallel.
+	silenceMu    sync.Mutex
+	silenceDepth int
 )
 
 func Unique(strSlice []string) []string {
@@ -48,25 +62,78 @@ func ShowBanner(version string, inputLength int, myOptions *opt.Options) {
 
 		// Check Updates
 		if !myOptions.DisableUpdateCheck {
-			resp, err := http.Get("https://github.com/ImAyrix/fallparams")
-			CheckError(err)
-			respByte, err := io.ReadAll(resp.Body)
-			CheckError(err)
-			body := string(respByte)
-			re, e := regexp.Compile(`fallparams\s+v(\d\.\d\.\d+)`)
-			CheckError(e)
-
-			msg := ""
-			if msg = fmt.Sprintf("an %soutdated%s", colorRed, colorReset); re.FindStringSubmatch(body)[1] == version {
-				msg = fmt.Sprintf("the %slatest%s", colorGreen, colorReset)
+			latest, err := latestVersion()
+			switch {
+			case err != nil:
+				// A failed update check must never stop the scan.
+				gologger.Info().Msgf("Update check skipped: %s", err)
+			case !isOlder(version, latest):
+				gologger.Info().Msgf("Installed fallparams is the %slatest%s version", colorGreen, colorReset)
+			default:
+				gologger.Info().Msgf("Installed fallparams is an %soutdated%s version (latest: v%s)", colorRed, colorReset, latest)
 			}
-			gologger.Info().Msgf("Installed fallparams is the %s version", msg)
 		}
 		gologger.Info().Msgf("Started creating a custom parameter wordlist using %d URLs", inputLength)
 		if myOptions.CrawlMode {
 			gologger.Info().Msgf("Crawl mode has been enabled\n")
 		}
 	}
+}
+
+// latestVersion returns the version of the latest fallparams release.
+// The version is read from the redirect GitHub sends for latestReleaseURL, so
+// no page has to be downloaded or scraped.
+func latestVersion() (string, error) {
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(latestReleaseURL)
+	if err != nil {
+		// Drop the 'Get "<url>":' prefix, the cause is what matters here.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return "", fmt.Errorf("could not reach GitHub: %w", err)
+	}
+	defer resp.Body.Close()
+
+	latest, ok := versionFromLocation(resp.Header.Get("Location"))
+	if !ok {
+		return "", fmt.Errorf("GitHub did not report a latest release (HTTP %d)", resp.StatusCode)
+	}
+	return latest, nil
+}
+
+// versionFromLocation extracts "1.0.12" from a release tag URL such as
+// https://github.com/ImAyrix/fallparams/releases/tag/v1.0.12
+func versionFromLocation(location string) (string, bool) {
+	matches := releaseTagRegex.FindStringSubmatch(location)
+	if len(matches) < 2 {
+		return "", false
+	}
+	return matches[1], true
+}
+
+// isOlder reports whether version a is lower than version b, comparing the
+// dot-separated parts as numbers ("1.0.9" is older than "1.0.12").
+func isOlder(a string, b string) bool {
+	partsA, partsB := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(partsA) && i < len(partsB); i++ {
+		numA, errA := strconv.Atoi(partsA[i])
+		numB, errB := strconv.Atoi(partsB[i])
+		if errA != nil || errB != nil {
+			// Not plain numbers: all that can be said is whether they differ.
+			return a != b
+		}
+		if numA != numB {
+			return numA < numB
+		}
+	}
+	return len(partsA) < len(partsB)
 }
 
 func FinalMessage(options *opt.Options) {
@@ -89,20 +156,46 @@ func FinalMessage(options *opt.Options) {
 
 func CheckError(e error) {
 	if e != nil {
+		// Crawls in other threads may have the output silenced, and a fatal
+		// error has to be seen.
+		restoreOutput()
 		gologger.Fatal().Msg(e.Error())
 	}
 }
 
+func restoreOutput() {
+	silenceMu.Lock()
+	defer silenceMu.Unlock()
+	os.Stdout = OriginalStdout
+	os.Stderr = OriginalStderr
+}
+
+// Silent discards everything written to os.Stdout and os.Stderr until the
+// matching Speak. Calls nest: the output comes back only when every crawl that
+// asked for silence has finished.
 func Silent() {
-	devNull, err := os.Open(os.DevNull)
-	CheckError(err)
-	os.Stdout = devNull
-	os.Stderr = devNull
+	silenceMu.Lock()
+	defer silenceMu.Unlock()
+	silenceDepth++
+	if silenceDepth == 1 {
+		// If the null device cannot be opened the crawl is merely noisier.
+		if devNull, err := os.Open(os.DevNull); err == nil {
+			os.Stdout = devNull
+			os.Stderr = devNull
+		}
+	}
 }
 
 func Speak() {
-	os.Stdout = OriginalStdout
-	os.Stderr = OriginalStderr
+	silenceMu.Lock()
+	defer silenceMu.Unlock()
+	if silenceDepth > 0 {
+		silenceDepth--
+	}
+	if silenceDepth == 0 {
+		os.Stdout = OriginalStdout
+		os.Stderr = OriginalStderr
+	}
 }
 
 func MyRegex(myRegex string, response string, indexes []int) []string {
@@ -132,6 +225,9 @@ func ParseHttpRequest(options *opt.Options) []string {
 		lines = append(lines, scanner.Text())
 	}
 
+	if len(lines) == 0 {
+		gologger.Fatal().Msgf("The request file %s is empty", options.InputHttpRequest)
+	}
 	if strings.Contains(lines[0], "HTTP/2") {
 		lines[0] = strings.Replace(lines[0], "HTTP/2", "HTTP/1.1", 1)
 	}

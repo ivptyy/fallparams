@@ -45,11 +45,21 @@ func DIR(directory string) []string {
 
 	var result []string
 	err := filepath.Walk(directory, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			// One unreadable entry must not end the run; Walk does not
+			// descend into a directory it could not read.
+			gologger.Error().Msgf("Skipping unreadable input: %s", err)
+			return nil
+		}
 		if !info.IsDir() {
-			dat, _ := os.ReadFile(path)
+			dat, err := os.ReadFile(path)
+			if err != nil {
+				gologger.Error().Msgf("Skipping unreadable input: %s", err)
+				return nil
+			}
 			result = append(result, info.Name()+"{==MY=FILE=NAME==}"+string(dat))
 		}
-		return err
+		return nil
 	})
 	CheckError(err)
 

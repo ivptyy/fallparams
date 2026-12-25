@@ -58,7 +58,9 @@ func Start(channel chan string, myOptions *opt.Options, wg *sync.WaitGroup) {
 		for _, i := range utils.Unique(Do(v, myOptions)) {
 			if len(i) <= myOptions.MaxLength && len(i) >= myOptions.MinLength {
 				if myOptions.SilentMode {
-					fmt.Println(i)
+					// Not os.Stdout: a crawl running in another thread may
+					// have it redirected at this moment.
+					fmt.Fprintln(utils.OriginalStdout, i)
 				}
 				if myOptions.OutputFile != "parameters.txt" || !myOptions.SilentMode {
 					file, err := os.OpenFile(myOptions.OutputFile, os.O_APPEND|os.O_WRONLY, 0666)

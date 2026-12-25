@@ -8,7 +8,11 @@ import (
 
 func QueryStringKey(link string) []string {
 	u, e := url.Parse(link)
-	utils.CheckError(e)
+	if e != nil {
+		// Not every input is a URL (offline mode passes file names); such a
+		// link simply has no query string keys.
+		return nil
+	}
 	var keys []string
 	for _, v := range strings.Split(u.RawQuery, "&") {
 		keys = append(keys, strings.Split(v, "=")[0])

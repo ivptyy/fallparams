@@ -3,6 +3,7 @@ package validate
 import (
 	"github.com/ImAyrix/fallparams/funcs/opt"
 	errorutil "github.com/projectdiscovery/utils/errors"
+	"net/http"
 	"net/url"
 	"strings"
 )
@@ -34,6 +35,14 @@ func Options(options *opt.Options) error {
 	}
 	if strings.ToUpper(options.RequestHttpMethod) != "GET" && options.Headless {
 		return errorutil.New("headless mode (-headless) works only with the GET HTTP request method")
+	}
+	if _, err := http.NewRequest(strings.ToUpper(options.RequestHttpMethod), "http://localhost", nil); err != nil {
+		return errorutil.New("the HTTP method (-method) %q is invalid.", options.RequestHttpMethod)
+	}
+	for _, header := range options.CustomHeaders {
+		if _, _, ok := SplitHeader(header); !ok {
+			return errorutil.New("the header (-header) %q is invalid, expected \"Name: Value\".", header)
+		}
 	}
 	if options.ProxyUrl != "" {
 		u, err := url.Parse(options.ProxyUrl)

@@ -6,28 +6,40 @@ import (
 	"crypto/tls"
 	"github.com/ImAyrix/fallparams/funcs/opt"
 	"github.com/ImAyrix/fallparams/funcs/utils"
+	"github.com/ImAyrix/fallparams/funcs/validate"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
+	"github.com/projectdiscovery/gologger"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
+
+// The shared transport is configured once: Start runs SendRequest from several
+// goroutines, and rewriting it on every call races with requests in flight.
+var configureTransport sync.Once
 
 func SendRequest(link string, myOptions *opt.Options) (*http.Response, string) {
 	client := &http.Client{
 		Timeout: 60 * time.Second,
 	}
-	http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	if myOptions.ProxyUrl != "" {
-		pUrl, _ := url.Parse(myOptions.ProxyUrl)
-		http.DefaultTransport.(*http.Transport).Proxy = http.ProxyURL(pUrl)
-	}
+	configureTransport.Do(func() {
+		transport := http.DefaultTransport.(*http.Transport)
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		if myOptions.ProxyUrl != "" {
+			pUrl, _ := url.Parse(myOptions.ProxyUrl)
+			transport.Proxy = http.ProxyURL(pUrl)
+		}
+	})
 
 	req, err := http.NewRequest(strings.ToUpper(myOptions.RequestHttpMethod), link, bytes.NewBuffer([]byte(myOptions.RequestBody)))
 	if err != nil {
-		return nil, "temp"
+		// Callers read the response headers, so never hand back a nil response.
+		return &http.Response{}, "temp"
 	}
 	if myOptions.InputHttpRequest == "" {
 		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
@@ -42,14 +54,23 @@ func SendRequest(link string, myOptions *opt.Options) (*http.Response, string) {
 
 	if len(myOptions.CustomHeaders) != 0 {
 		for _, v := range myOptions.CustomHeaders {
-			req.Header.Set(strings.Split(v, ":")[0], strings.Split(v, ":")[1])
+			if name, value, ok := validate.SplitHeader(v); ok {
+				req.Header.Set(name, value)
+				// net/http takes the Host header from the request, not
+				// from the header map.
+				if strings.EqualFold(name, "Host") {
+					req.Host = value
+				}
+			}
 		}
 	}
 	res, err := client.Do(req)
 	var resByte []byte
 	if err == nil && res != nil {
-		resByte, err = io.ReadAll(res.Body)
-		utils.CheckError(err)
+		defer res.Body.Close()
+		// A response cut off part-way is still worth scanning, and must not
+		// end a run over many URLs.
+		resByte, _ = io.ReadAll(res.Body)
 	} else {
 		return &http.Response{}, "temp"
 	}
@@ -57,6 +78,17 @@ func SendRequest(link string, myOptions *opt.Options) (*http.Response, string) {
 		time.Sleep(time.Duration(int32(myOptions.Delay)) * time.Second)
 	}
 	return res, string(resByte)
+}
+
+// chromedpErrorf logs chromedp errors as the library does by default, except
+// "could not unmarshal event": a browser newer than the bundled protocol
+// definitions sends events chromedp cannot decode, which is harmless but would
+// be printed for every such event.
+func chromedpErrorf(format string, args ...interface{}) {
+	if strings.HasPrefix(format, "could not unmarshal event") {
+		return
+	}
+	log.Printf("ERROR: "+format, args...)
 }
 
 func HeadlessBrowser(link string, myOptions *opt.Options) string {
@@ -90,15 +122,15 @@ func HeadlessBrowser(link string, myOptions *opt.Options) string {
 	}
 	if len(myOptions.CustomHeaders) > 0 {
 		for _, head := range myOptions.CustomHeaders {
-			key := strings.Split(head, ":")[0]
-			value := strings.Split(head, ":")[1][1:]
-			headers[key] = value
+			if key, value, ok := validate.SplitHeader(head); ok {
+				headers[key] = value
+			}
 		}
 	}
 
 	// Create a new context
 	allocContext, _ := chromedp.NewExecAllocator(context.Background(), options...)
-	ctx, cancel := chromedp.NewContext(allocContext)
+	ctx, cancel := chromedp.NewContext(allocContext, chromedp.WithErrorf(chromedpErrorf))
 	defer cancel()
 
 	// Set up network interception to add custom headers
@@ -106,13 +138,21 @@ func HeadlessBrowser(link string, myOptions *opt.Options) string {
 	utils.CheckError(err)
 
 	// Navigate to the URL and retrieve the page DOM
+	// Same limit as the plain HTTP client, so a page that never finishes
+	// loading cannot hang the run.
+	navCtx, cancelNav := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelNav()
 	var htmlContent string
-	err = chromedp.Run(ctx,
+	err = chromedp.Run(navCtx,
 		chromedp.Navigate(link),
 		chromedp.WaitReady("body"),
 		chromedp.OuterHTML("html", &htmlContent),
 	)
-	utils.CheckError(err)
+	if err != nil {
+		// One page that fails to load must not end a run over many URLs.
+		gologger.Error().Msgf("Could not load %s: %s", link, err)
+		return ""
+	}
 
 	return htmlContent
 }
